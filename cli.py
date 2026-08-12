@@ -5466,22 +5466,28 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         message_id = uuid.uuid4().hex
         if not content.strip():
             return {"sent": False, "message_id": message_id, "error": "Message content is empty"}
+        # Reject messages targeted at a different session ID — prevents
+        # misdelivery when the session ID rotates (e.g. /new, /resume,
+        # compaction) while the IPC server is still bound to the old ID.
+        sent_session_id = str(payload.get("session_id") or "")
+        if sent_session_id and sent_session_id != self.session_id:
+            return {
+                "sent": False,
+                "session": self.session_id,
+                "message_id": message_id,
+                "error": f"Session ID mismatch: message targeted '{sent_session_id}' "
+                         f"but this session is '{self.session_id}'",
+            }
         mode = str(payload.get("mode") or "auto").strip().lower()
         if mode not in {"auto", "queue", "steer", "interrupt", "reject"}:
             return {"sent": False, "message_id": message_id, "error": f"Unsupported mode: {mode}"}
         busy = bool(getattr(self, "_agent_running", False))
         status = "delivered"
 
-        if busy and mode == "reject":
-            return {
-                "sent": False,
-                "session": self.session_id,
-                "message_id": message_id,
-                "status": "busy",
-                "error": "Session is busy",
-            }
-
-        effective_mode = self.busy_input_mode if busy and mode == "auto" else mode
+        # IPC senders don't see the TUI — default to queue instead of the
+        # user-configured busy_input_mode (which may be "interrupt" and would
+        # destructively abort the running turn for a blind external sender).
+        effective_mode = "queue" if busy and mode == "auto" else mode
         if not busy:
             effective_mode = "queue"
         if busy and effective_mode == "reject":
@@ -5493,25 +5499,30 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 "error": "Session is busy",
             }
 
+        # Tag IPC-sourced messages so the user can see the message came from
+        # outside the TUI — the content is prepended with a provenance marker
+        # before it enters the input queue.
+        ipc_tagged = f"[hermes send] {content}"
+
         if busy and effective_mode == "steer":
             accepted = False
             try:
                 # AIAgent.steer() is internally locked; the IPC handler runs on
                 # a socket worker thread while the turn runs on process_loop.
                 if self.agent is not None and hasattr(self.agent, "steer"):
-                    accepted = bool(self.agent.steer(content))
+                    accepted = bool(self.agent.steer(ipc_tagged))
             except Exception as exc:
                 logger.debug("IPC steer failed; falling back to queue: %s", exc)
             if accepted:
                 status = "steered"
             else:
-                self._pending_input.put(content)
+                self._pending_input.put(ipc_tagged)
                 status = "queued"
         elif busy and effective_mode == "interrupt":
-            self._interrupt_queue.put(content)
+            self._interrupt_queue.put(ipc_tagged)
             status = "interrupt_queued"
         else:
-            self._pending_input.put(content)
+            self._pending_input.put(ipc_tagged)
             status = "queued" if busy else "delivered"
 
         app = getattr(self, "_app", None)
@@ -12195,18 +12206,6 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         """Run the interactive CLI loop with persistent input at bottom."""
         if not self._claim_active_session("cli"):
             return
-        if (self.config.get("session_ipc") or {}).get("enabled", True):
-            try:
-                from hermes_cli.session_ipc import SessionIPCServer
-
-                self._session_ipc_server = SessionIPCServer(
-                    self.session_id,
-                    self._handle_session_ipc_message,
-                    surface="cli",
-                )
-                self._session_ipc_server.start()
-            except Exception as exc:
-                logger.warning("Session IPC unavailable for this run: %s", exc)
 
         # Detect light/dark terminal mode now (before pt grabs the tty).
         # Caches the result so subsequent _hex_to_ansi / style calls
@@ -12340,6 +12339,22 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         self._last_turn_interrupted = False
         self._should_exit = False
         self._last_ctrl_c_time = 0  # Track double Ctrl+C for force exit
+
+        # Start session IPC server AFTER queue re-creation so messages
+        # arriving during startup window aren't dropped into the old queues
+        # that get replaced above.
+        if (self.config.get("session_ipc") or {}).get("enabled", True):
+            try:
+                from hermes_cli.session_ipc import SessionIPCServer
+
+                self._session_ipc_server = SessionIPCServer(
+                    self.session_id,
+                    self._handle_session_ipc_message,
+                    surface="cli",
+                )
+                self._session_ipc_server.start()
+            except Exception as exc:
+                logger.warning("Session IPC unavailable for this run: %s", exc)
 
         # Give plugin manager a CLI reference so plugins can inject messages
         from hermes_cli.plugins import get_plugin_manager
