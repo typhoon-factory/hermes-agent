@@ -12373,6 +12373,10 @@ def main():
             seen_plugin_commands = set()
             for cmd_info in discover_plugin_cli_commands():
                 if cmd_info["name"] in getattr(subparsers, "choices", {}):
+                    logging.getLogger(__name__).warning(
+                        "Plugin CLI command %r collides with a built-in subcommand and will be ignored",
+                        cmd_info["name"],
+                    )
                     seen_plugin_commands.add(cmd_info["name"])
                     continue
                 plugin_parser = subparsers.add_parser(
@@ -12391,6 +12395,10 @@ def main():
                 if cmd_info["name"] in seen_plugin_commands:
                     continue
                 if cmd_info["name"] in getattr(subparsers, "choices", {}):
+                    logging.getLogger(__name__).warning(
+                        "Plugin CLI command %r collides with a built-in subcommand and will be ignored",
+                        cmd_info["name"],
+                    )
                     continue
                 plugin_parser = subparsers.add_parser(
                     cmd_info["name"],

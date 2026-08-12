@@ -146,7 +146,12 @@ def _read_registry(path: Path) -> list[dict[str, Any]]:
 def _write_registry(path: Path, entries: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    prev_umask = os.umask(0o077) if os.name != "nt" else None
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    finally:
+        if prev_umask is not None:
+            os.umask(prev_umask)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump({"entries": entries}, fh, sort_keys=True)
@@ -195,7 +200,18 @@ def _socket_usable(path: Any) -> bool:
 
 
 def _prune_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [entry for entry in entries if _pid_alive(entry.get("pid")) and _socket_usable(entry.get("socket_path"))]
+    kept: list[dict[str, Any]] = []
+    for entry in entries:
+        if _pid_alive(entry.get("pid")) and _socket_usable(entry.get("socket_path")):
+            kept.append(entry)
+        else:
+            socket_path = entry.get("socket_path")
+            if socket_path:
+                try:
+                    Path(str(socket_path)).unlink()
+                except OSError:
+                    pass
+    return kept
 
 
 def register_live_session(session_id: str, socket_path: Path, *, surface: str = "cli") -> None:
@@ -330,16 +346,49 @@ class SessionIPCServer:
         self._server: socketserver.UnixStreamServer | None = None
         self._thread: threading.Thread | None = None
 
+    def _secure_socket_directory(self) -> None:
+        """Create the parent directory and verify ownership / mode atomically.
+
+        On POSIX, the directory MUST be owned by the calling user with mode
+        0700 (owner-only).  The /tmp fallback path is predictable: an attacker
+        who pre-creates the directory owns it and can swap its contents.
+        Failing closed here prevents directory squatting.
+        """
+        parent = self.socket_path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+
+        if os.name != "nt":
+            # Force 0700 before the lstat check so the mode verification
+            # below reflects the intended permissions, not the umask-default.
+            os.chmod(parent, 0o700)
+            info = parent.lstat()
+            if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                raise RuntimeError(
+                    f"Session IPC directory is not owned by the current user: {parent}"
+                )
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                raise RuntimeError(
+                    f"Session IPC directory mode is not 0700: {parent}"
+                )
+        else:
+            # On Windows, only allow the HERMES_HOME-scoped runtime directory.
+            # The /tmp fallback is not safe across Windows users.
+            from hermes_constants import get_hermes_home
+
+            runtime_root = get_hermes_home().resolve()
+            try:
+                parent.resolve().relative_to(runtime_root)
+            except ValueError:
+                raise RuntimeError(
+                    f"Session IPC sockets must live under HERMES_HOME "
+                    f"({runtime_root}) on Windows: {parent}"
+                )
+
     def start(self) -> None:
         if not hasattr(socketserver, "UnixStreamServer") or not hasattr(socket, "AF_UNIX"):
             raise RuntimeError("Unix-domain sockets are not supported by this Python build")
         assert self.socket_path is not None
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            try:
-                os.chmod(self.socket_path.parent, 0o700)
-            except OSError:
-                pass
+        self._secure_socket_directory()
         try:
             self.socket_path.unlink()
         except FileNotFoundError:
@@ -388,7 +437,14 @@ class SessionIPCServer:
             daemon_threads = True
             allow_reuse_address = True
 
-        self._server = _Server(str(self.socket_path), _Handler)
+        prev_umask: int | None = None
+        if os.name != "nt":
+            prev_umask = os.umask(0o077)
+        try:
+            self._server = _Server(str(self.socket_path), _Handler)
+        finally:
+            if prev_umask is not None:
+                os.umask(prev_umask)
         if os.name != "nt":
             os.chmod(self.socket_path, 0o600)
         register_live_session(self.session_id, self.socket_path, surface=self.surface)

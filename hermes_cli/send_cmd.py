@@ -296,7 +296,12 @@ def _load_hermes_env() -> None:
 
 
 def cmd_send(args: argparse.Namespace) -> None:
-    """Entry point wired into the top-level argparse dispatcher."""
+    """Entry point wired into the top-level argparse dispatcher.
+
+    NOTE: --wait (#51079) is deferred and not yet implemented.  When --wait is
+    eventually added, it should block until the agent has processed the injected
+    message and the response is streamed back to the sender.
+    """
 
     # Bridge ~/.hermes/.env and ~/.hermes/config.yaml into os.environ so the
     # gateway config loader (invoked downstream by send_message_tool and by
@@ -356,6 +361,12 @@ def cmd_send(args: argparse.Namespace) -> None:
         sys.exit(_SUCCESS_EXIT if result.get("sent") else _FAILURE_EXIT)
 
     target = _resolve_target(getattr(args, "to", None))
+    if target and getattr(args, "mode", "auto") != "auto":
+        print(
+            "hermes send: --mode is only valid with --session or --current, not with --to",
+            file=sys.stderr,
+        )
+        sys.exit(_USAGE_EXIT)
     if not target:
         print(
             "hermes send: --to PLATFORM[:channel[:thread]] is required\n"
