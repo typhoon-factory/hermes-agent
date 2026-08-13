@@ -140,7 +140,7 @@ def test_cli_ipc_message_routes_by_busy_mode(monkeypatch):
 
     assert result["sent"] is True
     assert result["status"] == "queued"
-    assert cli._pending_input.get_nowait() == "queued message"
+    assert cli._pending_input.get_nowait() == "[hermes send] queued message"
 
 
 def test_cli_ipc_auto_reject_mode_reports_busy():
