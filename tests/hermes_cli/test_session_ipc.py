@@ -143,7 +143,8 @@ def test_cli_ipc_message_routes_by_busy_mode(monkeypatch):
     assert cli._pending_input.get_nowait() == "[hermes send] queued message"
 
 
-def test_cli_ipc_auto_reject_mode_reports_busy():
+def test_cli_ipc_auto_queues_even_when_user_busy_mode_is_reject():
+    """IPC senders don't see the TUI — default to queue, not user's busy_input_mode."""
     HermesCLI, cli = _cli_stub(running=True, busy_mode="reject")
 
     result = HermesCLI._handle_session_ipc_message(
@@ -151,9 +152,9 @@ def test_cli_ipc_auto_reject_mode_reports_busy():
         {"content": "do not queue", "mode": "auto"},
     )
 
-    assert result["sent"] is False
-    assert result["status"] == "busy"
-    assert cli._pending_input.empty()
+    assert result["sent"] is True
+    assert result["status"] == "queued"
+    assert cli._pending_input.get_nowait() == "[hermes send] do not queue"
 
 
 def test_cli_ipc_explicit_reject_mode_reports_busy():
@@ -179,7 +180,7 @@ def test_cli_ipc_interrupt_mode_uses_interrupt_queue():
 
     assert result["sent"] is True
     assert result["status"] == "interrupt_queued"
-    assert cli._interrupt_queue.get_nowait() == "interrupt this"
+    assert cli._interrupt_queue.get_nowait() == "[hermes send] interrupt this"
     assert cli._pending_input.empty()
 
 
@@ -202,7 +203,7 @@ def test_cli_ipc_steer_mode_uses_agent_steer():
 
     assert result["sent"] is True
     assert result["status"] == "steered"
-    assert agent.seen == ["steer this"]
+    assert agent.seen == ["[hermes send] steer this"]
     assert cli._pending_input.empty()
 
 
@@ -216,7 +217,7 @@ def test_cli_ipc_idle_session_delivers_next_turn():
 
     assert result["sent"] is True
     assert result["status"] == "delivered"
-    assert cli._pending_input.get_nowait() == "next turn"
+    assert cli._pending_input.get_nowait() == "[hermes send] next turn"
 
 
 def test_cli_ipc_preserves_message_whitespace():
@@ -229,4 +230,4 @@ def test_cli_ipc_preserves_message_whitespace():
     )
 
     assert result["sent"] is True
-    assert cli._pending_input.get_nowait() == content
+    assert cli._pending_input.get_nowait() == "[hermes send] " + content
