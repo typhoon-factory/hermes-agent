@@ -2685,6 +2685,9 @@ def _pending_slash_is_command_leak(
 def _event_for_leftover_gateway_session_ipc_steer(
     result: dict[str, Any],
     source: SessionSource,
+    *,
+    session_key: str | None = None,
+    session_id: str | None = None,
 ) -> MessageEvent | None:
     """Rebuild the protected event for a trusted steer handed to a new turn."""
     text = str(result.get("pending_steer") or "").strip()
@@ -2695,6 +2698,10 @@ def _event_for_leftover_gateway_session_ipc_steer(
         message_type=MessageType.TEXT,
         source=source,
         internal=True,
+        metadata={
+            "gateway_session_key": session_key or "",
+            "gateway_session_id": session_id or "",
+        },
     )
 
 
@@ -2746,6 +2753,8 @@ def _event_for_leftover_steer(
     *,
     trusted_session_ipc: bool,
     source: SessionSource,
+    session_key: str | None = None,
+    session_id: str | None = None,
 ) -> MessageEvent:
     if trusted_session_ipc:
         return _new_gateway_session_ipc_event(
@@ -2753,6 +2762,10 @@ def _event_for_leftover_steer(
             message_type=MessageType.TEXT,
             source=source,
             internal=True,
+            metadata={
+                "gateway_session_key": session_key or "",
+                "gateway_session_id": session_id or "",
+            },
         )
     return MessageEvent(
         text=text,
@@ -2764,12 +2777,17 @@ def _event_for_leftover_steer(
 def _events_for_leftover_steers(
     result: dict[str, Any],
     source: SessionSource,
+    *,
+    session_key: str | None = None,
+    session_id: str | None = None,
 ) -> list[MessageEvent]:
     return [
         _event_for_leftover_steer(
             text,
             trusted_session_ipc=trusted,
             source=source,
+            session_key=session_key,
+            session_id=session_id,
         )
         for text, trusted in _leftover_steer_chunks(result)
     ]
@@ -2780,11 +2798,16 @@ def _prioritize_leftover_steers(
     source: SessionSource,
     pending_event: MessageEvent | None,
     pending_text: str | None,
+    *,
+    session_key: str | None = None,
+    session_id: str | None = None,
 ) -> tuple[MessageEvent | None, str | None, list[MessageEvent], bool]:
     """Choose the next recovered steer and defer every later follow-up."""
     leftovers = [
         event
-        for event in _events_for_leftover_steers(result, source)
+        for event in _events_for_leftover_steers(
+            result, source, session_key=session_key, session_id=session_id
+        )
         if not _pending_slash_is_command_leak(event.text, event)
     ]
     if not leftovers:
@@ -5296,6 +5319,7 @@ class TurnRunner:
                             ctx.session_key,
                             ctx.source,
                             _unconsumed_steer_chunks,
+                            session_id=ctx.session_id,
                         ),
                         ctx._loop_for_step,
                     )
@@ -8711,12 +8735,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         text: str,
         *,
         trusted_session_ipc: bool,
+        session_id: str | None = None,
     ) -> bool:
         """Put an accepted steer first in line when its active turn raises."""
         return await self._requeue_failed_turn_steers(
             session_key,
             source,
             [(text, trusted_session_ipc)],
+            session_id=session_id,
         )
 
     async def _requeue_failed_turn_steers(
@@ -8724,6 +8750,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         session_key: str,
         source: SessionSource,
         chunks: list[tuple[str, bool]],
+        *,
+        session_id: str | None = None,
     ) -> bool:
         """Put accepted steers first in line without collapsing provenance."""
         adapter = self._adapter_for_source(source)
@@ -8732,6 +8760,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 pending_text,
                 trusted_session_ipc=trusted,
                 source=source,
+                session_key=session_key,
+                session_id=session_id,
             )
             for text, trusted in chunks
             if (pending_text := str(text or "").strip())
@@ -11265,25 +11295,34 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Local exact-session control plane.  This is deliberately a Unix
         # socket under the active HERMES_HOME (mode 0600), never a TCP listener.
-        try:
-            from gateway.session_ipc import GatewaySessionIPCServer
+        # Gated on gateway.session_ipc.enabled (default True — operators can
+        # set it to false to disable the IPC server).
+        _ipc_enabled = getattr(
+            getattr(self.config, "session_ipc", None), "enabled", True
+        )
+        if _ipc_enabled:
+            try:
+                from gateway.session_ipc import GatewaySessionIPCServer
 
-            ipc_profiles = {self._active_profile_name()}
-            if getattr(self.config, "multiplex_profiles", False):
-                ipc_profiles.update(self._profile_adapters.keys())
-            self._session_ipc_server = GatewaySessionIPCServer(
-                self._inject_exact_session,
-                profile=self._active_profile_name(),
-                served_profiles=ipc_profiles,
-            )
-            await self._session_ipc_server.start()
-            logger.info(
-                "Gateway session IPC listening at %s",
-                self._session_ipc_server.socket_path,
-            )
-        except Exception:
+                ipc_profiles = {self._active_profile_name()}
+                if getattr(self.config, "multiplex_profiles", False):
+                    ipc_profiles.update(self._profile_adapters.keys())
+                self._session_ipc_server = GatewaySessionIPCServer(
+                    self._inject_exact_session,
+                    profile=self._active_profile_name(),
+                    served_profiles=ipc_profiles,
+                )
+                await self._session_ipc_server.start()
+                logger.info(
+                    "Gateway session IPC listening at %s",
+                    self._session_ipc_server.socket_path,
+                )
+            except Exception:
+                self._session_ipc_server = None
+                logger.warning("Gateway session IPC unavailable", exc_info=True)
+        else:
             self._session_ipc_server = None
-            logger.warning("Gateway session IPC unavailable", exc_info=True)
+            logger.info("Gateway session IPC disabled (gateway.session_ipc.enabled = false)")
 
         # Loop-liveness heartbeat (#66892): an asyncio task so a frozen loop
         # stops refreshing ``state/gateway.heartbeat``. Cancelled with the
@@ -12165,6 +12204,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "Gateway is not accepting new session tasks",
             )
 
+        # Snapshot and validate the route under the session-store lock.  The
+        # lock is a NON-reentrant ``threading.Lock`` held by this to_thread
+        # worker, so we must NOT block on ``.result()`` here: the event-loop
+        # thread could be waiting on the same lock, and the two would
+        # deadlock.  Release the lock before any cross-thread handoff below.
         lock = getattr(self.session_store, "_lock", nullcontext())
         with lock:
             ensure_loaded = getattr(self.session_store, "_ensure_loaded_locked", None)
@@ -12180,7 +12224,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if getattr(entry, "session_key", None) != session_key:
                 raise SessionIPCRequestError(
                     "route_ambiguous",
-                    f"Gateway route key disagrees with stored session_key {session_key!r}",
+                    f"Gateway route key disagrees with its stored session_key {session_key!r}",
                 )
 
             session_id = str(getattr(entry, "session_id", "") or "")
@@ -12233,52 +12277,70 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     f"No live adapter owns exact route {session_key!r}",
                 )
 
-            event = _new_gateway_session_ipc_event(
-                text=message.strip(),
-                message_type=MessageType.TEXT,
-                source=source,
-                internal=True,
-                metadata={
-                    "gateway_session_ipc_task": True,
-                    "gateway_session_key": session_key,
-                    "gateway_session_id": session_id,
-                    "gateway_session_idempotency_key": idempotency_key,
-                },
-            )
+        # Lock released.  Cheap revalidation against rotation: the
+        # ``expected_session_id`` fence already pins the caller to one exact
+        # session, so a single re-read (no blocking handoff) is enough to
+        # detect a rotation that slipped in between validation and dispatch.
+        with lock:
+            current_entry = getattr(
+                self.session_store, "_entries", {}
+            ).get(session_key)
+            if current_entry is None or str(
+                getattr(current_entry, "session_id", "") or ""
+            ) != expected_session_id:
+                raise SessionIPCRequestError(
+                    "route_rotated",
+                    f"Exact route rotated before dispatch for expected session "
+                    f"{expected_session_id!r}",
+                )
 
-            running_agent = getattr(self, "_running_agents", {}).get(session_key)
+        event = _new_gateway_session_ipc_event(
+            text=message.strip(),
+            message_type=MessageType.TEXT,
+            source=source,
+            internal=True,
+            metadata={
+                "gateway_session_ipc_task": True,
+                "gateway_session_key": session_key,
+                "gateway_session_id": session_id,
+                "gateway_session_idempotency_key": idempotency_key,
+            },
+        )
+
+        running_agent = getattr(self, "_running_agents", {}).get(session_key)
+        ensure_not_cancelled()
+        if (
+            running_agent is not None
+            and running_agent is not _AGENT_PENDING_SENTINEL
+            and hasattr(running_agent, "steer")
+        ):
+            try:
+                with mutation_gate:
+                    ensure_not_cancelled()
+                    if running_agent.steer(
+                        event.text,
+                        _gateway_session_ipc=True,
+                    ):
+                        committed.set()
+                        disposition = "steered"
+                    else:
+                        disposition = ""
+            except Exception:
+                logger.warning("Exact-session IPC steer failed; queueing", exc_info=True)
+                disposition = ""
+            if disposition:
+                return {
+                    "ok": True,
+                    "profile": profile,
+                    "session_key": session_key,
+                    "session_id": session_id,
+                    "disposition": disposition,
+                }
+
+        with mutation_gate:
             ensure_not_cancelled()
-            if (
-                running_agent is not None
-                and running_agent is not _AGENT_PENDING_SENTINEL
-                and hasattr(running_agent, "steer")
-            ):
+            if session_key in getattr(self, "_running_agents", {}):
                 try:
-                    with mutation_gate:
-                        ensure_not_cancelled()
-                        if running_agent.steer(
-                            event.text,
-                            _gateway_session_ipc=True,
-                        ):
-                            committed.set()
-                            disposition = "steered"
-                        else:
-                            disposition = ""
-                except Exception:
-                    logger.warning("Exact-session IPC steer failed; queueing", exc_info=True)
-                    disposition = ""
-                if disposition:
-                    return {
-                        "ok": True,
-                        "profile": profile,
-                        "session_key": session_key,
-                        "session_id": session_id,
-                        "disposition": disposition,
-                    }
-
-            with mutation_gate:
-                ensure_not_cancelled()
-                if session_key in getattr(self, "_running_agents", {}):
                     accepted = asyncio.run_coroutine_threadsafe(
                         self._enqueue_internal_task_on_loop(
                             adapter,
@@ -12287,13 +12349,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             cancelled,
                         ),
                         event_loop,
-                    ).result()
-                    if not accepted:
-                        raise SessionIPCRequestError(
-                            "queue_full",
-                            f"Pending queue is full for exact route {session_key!r}",
-                        )
-                else:
+                    ).result(timeout=30.0)
+                except concurrent.futures.TimeoutError:
+                    raise SessionIPCRequestError(
+                        "request_timeout",
+                        f"Timed out queueing task for exact route {session_key!r}",
+                    )
+                if not accepted:
+                    raise SessionIPCRequestError(
+                        "queue_full",
+                        f"Pending queue is full for exact route {session_key!r}",
+                    )
+            else:
+                try:
                     accepted = asyncio.run_coroutine_threadsafe(
                         self._accept_internal_task_on_loop(
                             adapter,
@@ -12302,21 +12370,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             cancelled,
                         ),
                         event_loop,
-                    ).result()
-                    if not accepted:
-                        raise SessionIPCRequestError(
-                            "acceptance_failed",
-                            f"Exact route {session_key!r} could not be synchronously claimed",
-                        )
-                committed.set()
+                    ).result(timeout=30.0)
+                except concurrent.futures.TimeoutError:
+                    raise SessionIPCRequestError(
+                        "request_timeout",
+                        f"Timed out accepting task for exact route {session_key!r}",
+                    )
+                if not accepted:
+                    raise SessionIPCRequestError(
+                        "acceptance_failed",
+                        f"Exact route {session_key!r} could not be synchronously claimed",
+                    )
+            committed.set()
 
-            return {
-                "ok": True,
-                "profile": profile,
-                "session_key": session_key,
-                "session_id": session_id,
-                "disposition": "queued",
-            }
+        return {
+            "ok": True,
+            "profile": profile,
+            "session_key": session_key,
+            "session_id": session_id,
+            "disposition": "queued",
+        }
 
     # ── Kanban board watchers ───────────────────────────────────────────
     # The kanban notifier/dispatcher watcher loops + their helpers live in
@@ -24944,6 +25017,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     source,
                     pending_event,
                     pending,
+                    session_key=session_key,
+                    session_id=session_id,
                 )
                 if result
                 else (pending_event, pending, [], False)

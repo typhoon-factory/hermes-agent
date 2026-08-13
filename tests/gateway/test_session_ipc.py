@@ -462,12 +462,15 @@ async def test_failed_turn_requeues_accepted_ipc_steer_before_followups():
         _source(),
         "/restart trusted recovery task",
         trusted_session_ipc=True,
+        session_id=SESSION_ID,
     )
 
     recovered = adapter._pending_messages[SESSION_KEY]
     assert preserved is True
     assert is_gateway_session_ipc_task(recovered)
     assert recovered.text == "/restart trusted recovery task"
+    assert recovered.metadata["gateway_session_key"] == SESSION_KEY
+    assert recovered.metadata["gateway_session_id"] == SESSION_ID
     assert runner._queued_events[SESSION_KEY] == [existing, tail]
 
 @pytest.mark.asyncio
@@ -487,6 +490,7 @@ async def test_failed_turn_requeues_mixed_steers_with_independent_trust():
             ("/stop", False),
             ("/restart trusted recovery task", True),
         ],
+        session_id=SESSION_ID,
     )
 
     user_command = adapter._pending_messages[SESSION_KEY]
@@ -497,6 +501,8 @@ async def test_failed_turn_requeues_mixed_steers_with_independent_trust():
     ) is True
     assert is_gateway_session_ipc_task(trusted_task)
     assert trusted_task.text == "/restart trusted recovery task"
+    assert trusted_task.metadata["gateway_session_key"] == SESSION_KEY
+    assert trusted_task.metadata["gateway_session_id"] == SESSION_ID
     assert followup is existing
 
 
@@ -610,6 +616,8 @@ def test_leftover_gateway_ipc_steer_rebuilds_protected_event():
             "pending_steer_is_gateway_session_ipc": True,
         },
         _source(),
+        session_key=SESSION_KEY,
+        session_id=SESSION_ID,
     )
 
     assert event is not None
@@ -617,6 +625,8 @@ def test_leftover_gateway_ipc_steer_rebuilds_protected_event():
     assert is_gateway_session_ipc_task(event)
     assert event.is_command() is False
     assert gateway_run._pending_slash_is_command_leak(event.text, event) is False
+    assert event.metadata["gateway_session_key"] == SESSION_KEY
+    assert event.metadata["gateway_session_id"] == SESSION_ID
 
 def test_mixed_leftover_steers_rebuild_separate_trust_domains():
     events = gateway_run._events_for_leftover_steers(
@@ -631,6 +641,8 @@ def test_mixed_leftover_steers_rebuild_separate_trust_domains():
             ],
         },
         _source(),
+        session_key=SESSION_KEY,
+        session_id=SESSION_ID,
     )
 
     assert [event.text for event in events] == [
@@ -644,6 +656,8 @@ def test_mixed_leftover_steers_rebuild_separate_trust_domains():
     assert gateway_run._pending_slash_is_command_leak(
         events[1].text, events[1]
     ) is False
+    assert events[1].metadata["gateway_session_key"] == SESSION_KEY
+    assert events[1].metadata["gateway_session_id"] == SESSION_ID
 
 
 def test_recovered_ipc_steer_precedes_already_pending_followup():
@@ -666,6 +680,8 @@ def test_recovered_ipc_steer_precedes_already_pending_followup():
             _source(),
             followup,
             followup.text,
+            session_key=SESSION_KEY,
+            session_id=SESSION_ID,
         )
     )
 
@@ -673,6 +689,8 @@ def test_recovered_ipc_steer_precedes_already_pending_followup():
     assert is_gateway_session_ipc_task(next_event)
     assert next_text == "/restart trusted task"
     assert deferred == [followup]
+    assert next_event.metadata["gateway_session_key"] == SESSION_KEY
+    assert next_event.metadata["gateway_session_id"] == SESSION_ID
 
 
 def test_dropped_user_command_does_not_strand_recovered_ipc_steer():

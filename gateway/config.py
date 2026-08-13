@@ -870,6 +870,26 @@ _PLATFORM_CONNECTED_CHECKERS: dict[Platform, Callable[[PlatformConfig], bool]] =
 
 
 @dataclass
+class SessionIPCConfig:
+    """Configuration for the gateway's in-process session-IPC control plane.
+
+    This is an internal Unix socket (mode 0600 under HERMES_HOME), never a
+    TCP listener.  Operators can disable it with
+    ``gateway.session_ipc.enabled: false`` in config.yaml.
+    """
+    enabled: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"enabled": self.enabled}
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SessionIPCConfig":
+        if not isinstance(data, dict) or not data:
+            return cls()
+        return cls(enabled=_coerce_bool(data.get("enabled"), True))
+
+
+@dataclass
 class GatewayConfig:
     """
     Main gateway configuration.
@@ -942,6 +962,9 @@ class GatewayConfig:
 
     # Streaming configuration
     streaming: StreamingConfig = field(default_factory=StreamingConfig)
+
+    # Session-IPC control-plane configuration
+    session_ipc: SessionIPCConfig = field(default_factory=SessionIPCConfig)
 
     # Session store pruning: drop SessionEntry records older than this many
     # days from the in-memory dict and sessions.json.  Keeps the store from
@@ -1074,6 +1097,7 @@ class GatewayConfig:
             "loop_watchdog": self.loop_watchdog,
             "unauthorized_dm_behavior": self.unauthorized_dm_behavior,
             "streaming": self.streaming.to_dict(),
+            "session_ipc": self.session_ipc.to_dict(),
             "session_store_max_age_days": self.session_store_max_age_days,
             "profile_routes": [
                 asdict(r) if is_dataclass(r) and not isinstance(r, type) else r
@@ -1189,6 +1213,12 @@ class GatewayConfig:
         from gateway.profile_routing import parse_profile_routes
         profile_routes = parse_profile_routes(data.get("profile_routes") or [])
 
+        # Parse session-IPC config: top-level wins; nested gateway.* fallback.
+        session_ipc_data = data.get("session_ipc")
+        if not isinstance(session_ipc_data, dict) and isinstance(nested_gateway, dict):
+            session_ipc_data = nested_gateway.get("session_ipc")
+        session_ipc = SessionIPCConfig.from_dict(session_ipc_data or {})
+
         return cls(
             platforms=platforms,
             default_reset_policy=default_policy,
@@ -1212,6 +1242,7 @@ class GatewayConfig:
             max_concurrent_sessions=max_concurrent_sessions,
             unauthorized_dm_behavior=unauthorized_dm_behavior,
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
+            session_ipc=session_ipc,
             session_store_max_age_days=session_store_max_age_days,
             profile_routes=profile_routes,
         )
@@ -1380,6 +1411,14 @@ def load_gateway_config() -> GatewayConfig:
                 streaming_cfg = gateway_section.get("streaming")
             if isinstance(streaming_cfg, dict):
                 gw_data["streaming"] = streaming_cfg
+
+            # Session-IPC control-plane: top-level wins; nested gateway.* fallback
+            # (matches the gateway.streaming precedence pattern).
+            session_ipc_cfg = yaml_cfg.get("session_ipc")
+            if not isinstance(session_ipc_cfg, dict) and isinstance(gateway_section, dict):
+                session_ipc_cfg = gateway_section.get("session_ipc")
+            if isinstance(session_ipc_cfg, dict):
+                gw_data["session_ipc"] = session_ipc_cfg
 
             if "reset_triggers" in yaml_cfg:
                 gw_data["reset_triggers"] = yaml_cfg["reset_triggers"]
