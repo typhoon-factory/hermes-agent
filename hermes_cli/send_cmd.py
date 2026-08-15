@@ -164,6 +164,26 @@ def _list_targets(platform_filter: Optional[str], *, json_mode: bool) -> int:
 
     platforms = dict(raw.get("platforms") or {})
 
+    # Merge in configured-but-undiscovered platforms so `--list` never hides
+    # a working send target. The directory only contains platforms the
+    # gateway has discovered channels for; a platform configured via env /
+    # config.yaml that has never run channel discovery (e.g. a fresh SimpleX
+    # setup used only for outbound `hermes send`) would otherwise be
+    # invisible, leaving users guessing at platform names.
+    try:
+        from gateway.config import load_gateway_config
+
+        gw_config = load_gateway_config()
+        for plat in gw_config.get_connected_platforms():
+            plat_name = getattr(plat, "value", str(plat))
+            if plat_name in ("local", "api_server", "webhook"):
+                continue
+            platforms.setdefault(plat_name, [])
+    except Exception:
+        # Directory contents alone are still useful; don't fail --list over
+        # a config parse problem.
+        pass
+
     if platform_filter:
         key = platform_filter.strip().lower()
         filtered = {k: v for k, v in platforms.items() if k.lower() == key}
@@ -180,16 +200,17 @@ def _list_targets(platform_filter: Optional[str], *, json_mode: bool) -> int:
         print(json.dumps({"platforms": platforms}, indent=2, default=str))
         return _SUCCESS_EXIT
 
-    if not any(platforms.values()):
+    if not platforms:
         print("No messaging platforms configured or no channels discovered yet.")
         print("Set one up with `hermes gateway setup`, or run the gateway once so")
         print("channel discovery can populate ~/.hermes/channel_directory.json.")
         return _SUCCESS_EXIT
 
     # Human display — when unfiltered, reuse the shared formatter the agent
-    # already sees. When filtered, build a minimal view ourselves.
+    # already sees (passing the merged view so configured-but-undiscovered
+    # platforms are listed too). When filtered, build a minimal view ourselves.
     if platform_filter is None:
-        print(format_directory_for_display())
+        print(format_directory_for_display(platforms))
         return _SUCCESS_EXIT
 
     for plat_name in sorted(platforms):
@@ -242,10 +263,22 @@ def _load_hermes_env() -> None:
     env_path = home / ".env"
     if load_dotenv and env_path.exists():
         try:
-            load_dotenv(str(env_path), override=True, encoding="utf-8")
+            # utf-8-sig strips a leading UTF-8 BOM if present (PowerShell 5.1
+            # Set-Content -Encoding UTF8 / Notepad) and is a no-op for
+            # BOM-less UTF-8. Plain "utf-8" would keep U+FEFF on the first
+            # key name and silently drop it from os.environ under its
+            # canonical name.
+            load_dotenv(str(env_path), override=True, encoding="utf-8-sig")
         except UnicodeDecodeError:
             try:
-                load_dotenv(str(env_path), override=True, encoding="latin-1")
+                # utf-8-sig can't strip a BOM once we fall back to latin-1.
+                import codecs
+                import io
+
+                raw = env_path.read_bytes()
+                if raw.startswith(codecs.BOM_UTF8):
+                    raw = raw[len(codecs.BOM_UTF8) :]
+                load_dotenv(stream=io.StringIO(raw.decode("latin-1")), override=True)
             except Exception:
                 pass
         except Exception:
@@ -293,12 +326,40 @@ def _load_hermes_env() -> None:
 
 
 def cmd_send(args: argparse.Namespace) -> None:
-    """Entry point wired into the top-level argparse dispatcher.
+    """Entry point wired into the top-level argparse dispatcher."""
 
-    NOTE: --wait (#51079) is deferred and not yet implemented.  When --wait is
-    eventually added, it should block until the agent has processed the injected
-    message and the response is streamed back to the sender.
-    """
+    # ── Local live-session delivery ──────────────────────────────────
+    # ``--current`` / ``--session`` route through the local session IPC
+    # surface (hermes_cli.session_ipc) instead of the messaging-gateway
+    # tool. This injects the message into a running CLI/TUI/desktop
+    # session's input queue so the agent actually processes it.
+    if getattr(args, "current", False) or getattr(args, "session", None):
+        from hermes_cli.session_ipc import send_message_to_session
+
+        message = _read_message_body(
+            getattr(args, "message", None),
+            getattr(args, "file", None),
+        )
+        if message is None or not message.strip():
+            print(
+                "hermes send: no message provided. Pass text as a positional "
+                "argument, use --file PATH, or pipe data via stdin.",
+                file=sys.stderr,
+            )
+            sys.exit(_USAGE_EXIT)
+
+        result = send_message_to_session(
+            session=getattr(args, "session", None),
+            message=message,
+            mode=getattr(args, "mode", "auto"),
+            current=bool(getattr(args, "current", False)),
+        )
+        if result.get("sent"):
+            label = result.get("session") or "session"
+            print(f"sent to {label}")
+            sys.exit(_SUCCESS_EXIT)
+        print(f"hermes send: {result.get('error', 'unknown error')}", file=sys.stderr)
+        sys.exit(_FAILURE_EXIT)
 
     # Bridge ~/.hermes/.env and ~/.hermes/config.yaml into os.environ so the
     # gateway config loader (invoked downstream by send_message_tool and by
@@ -313,57 +374,7 @@ def cmd_send(args: argparse.Namespace) -> None:
         exit_code = _list_targets(platform_filter, json_mode=getattr(args, "json", False))
         sys.exit(exit_code)
 
-    live_session = getattr(args, "session", None)
-    use_current = bool(getattr(args, "current", False))
-    if live_session or use_current:
-        if getattr(args, "to", None):
-            print(
-                "hermes send: --to cannot be combined with --session or --current",
-                file=sys.stderr,
-            )
-            sys.exit(_USAGE_EXIT)
-        message = _read_message_body(
-            getattr(args, "message", None),
-            getattr(args, "file", None),
-        )
-        if message is None or not message.strip():
-            print(
-                "hermes send: no message provided. Pass text as a positional "
-                "argument, use --file PATH, or pipe data via stdin.",
-                file=sys.stderr,
-            )
-            sys.exit(_USAGE_EXIT)
-        subject = getattr(args, "subject", None)
-        if subject:
-            message = f"{subject}\n\n{message.lstrip()}"
-        from hermes_cli.session_ipc import send_message_to_session
-
-        result = send_message_to_session(
-            session=live_session,
-            current=use_current,
-            message=message,
-            mode=getattr(args, "mode", "auto"),
-        )
-        if getattr(args, "json", False):
-            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
-        elif not getattr(args, "quiet", False):
-            if result.get("sent"):
-                print("sent: true")
-                print(f"session: {result.get('session')}")
-                print(f"message_id: {result.get('message_id')}")
-                print(f"status: {result.get('status')}")
-            else:
-                print("sent: false")
-                print(f"error: {result.get('error')}", file=sys.stderr)
-        sys.exit(_SUCCESS_EXIT if result.get("sent") else _FAILURE_EXIT)
-
     target = _resolve_target(getattr(args, "to", None))
-    if target and getattr(args, "mode", "auto") != "auto":
-        print(
-            "hermes send: --mode is only valid with --session or --current, not with --to",
-            file=sys.stderr,
-        )
-        sys.exit(_USAGE_EXIT)
     if not target:
         print(
             "hermes send: --to PLATFORM[:channel[:thread]] is required\n"
@@ -437,8 +448,6 @@ def register_send_subparser(subparsers) -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  hermes send --to telegram \"deploy finished\"\n"
-            "  hermes send --current \"continue with the queued review\"\n"
-            "  hermes send --session 20260622_153814_f1c0de --mode queue \"run this next\"\n"
             "  echo \"RAM 92%\" | hermes send --to telegram:-1001234567890\n"
             "  hermes send --to discord:#ops --file /tmp/report.md\n"
             "  hermes send --to slack:#eng --subject \"[CI]\" --file build.log\n"
@@ -461,27 +470,8 @@ def register_send_subparser(subparsers) -> argparse.ArgumentParser:
             "'platform:chat_id', 'platform:chat_id:thread_id', or "
             "'platform:#channel-name'. Examples: telegram, "
             "telegram:-1001234567890:17585, discord:#ops, slack:C0123ABCD, "
-            "signal:+15551234567. Required unless --session/--current is used."
+            "signal:+15551234567."
         ),
-    )
-    live_target = parser.add_mutually_exclusive_group()
-    live_target.add_argument(
-        "--session",
-        metavar="SESSION_ID",
-        default=None,
-        help="Send to a running interactive Hermes session by ID or unique prefix.",
-    )
-    live_target.add_argument(
-        "--current",
-        action="store_true",
-        default=False,
-        help="Send to the most recently started running interactive Hermes session.",
-    )
-    parser.add_argument(
-        "--mode",
-        choices=["auto", "queue", "steer", "interrupt", "reject"],
-        default="auto",
-        help="Busy-session behavior for --session/--current (default: auto, follows the running session's configured busy behavior).",
     )
 
     parser.add_argument(
@@ -535,6 +525,34 @@ def register_send_subparser(subparsers) -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Emit raw JSON result instead of human-readable output.",
+    )
+
+    parser.add_argument(
+        "--current",
+        action="store_true",
+        default=False,
+        help=(
+            "Send to the most recently active local Hermes session "
+            "(CLI/TUI/desktop) instead of a messaging platform. Requires a "
+            "running `hermes serve`/TUI/CLI session with session IPC enabled."
+        ),
+    )
+
+    parser.add_argument(
+        "--session",
+        metavar="ID",
+        default=None,
+        help=(
+            "Send to a specific local Hermes session by id or unique id "
+            "prefix instead of a messaging platform."
+        ),
+    )
+
+    parser.add_argument(
+        "--mode",
+        metavar="MODE",
+        default="auto",
+        help="Delivery mode for local-session sends (default: auto).",
     )
 
     parser.set_defaults(func=cmd_send)
